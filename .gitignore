@@ -1,6 +1,29 @@
+# Virtual Environment (Do not push python binaries/libraries)
 venv/
 .venv/
+env/
+
+# Vector Database (Do not push your local Chroma DB vector database)
+chroma_db/
+**/chroma_db/
+
+# Raw Corporate Documents (Do not leak internal handbooks/guides)
+documents/
+*.pdf
+*.docx
+*.pptx
+
+# Local Application Configurations & Security Maps
+config_copilot.txt
+
+# Python & OS Cache Files
 __pycache__/
 *.pyc
-chroma_db_win/
+*.pyo
+*.pyd
+.pytest_cache/
+.DS_Store
+Thumbs.db
+
+# Environment Variables & API Keys (if you use them later)
 .env

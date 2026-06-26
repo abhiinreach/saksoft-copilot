@@ -1,0 +1,37 @@
+[ User Types Prompt ]
+         │
+         ▼
+ 1. Presentation Layer (Streamlit)
+    - Captures query: "How many Earned Leaves can I carry over next year?"
+    - Bundles it with current user token context (e.g., Abhilash Bose).
+         │
+         ▼
+ 2. Orchestration Layer (LangChain)
+    - Receives raw string query.
+    - Routes the string down to the Vector Database tool to search for context.
+         │
+         ▼
+ 3. Database Search & Retrieval (ChromaDB + BGE Embeddings)
+    - The BGE embedding model turns the query into a temporary vector math code.
+    - ChromaDB compares this code against the pre-compiled 'chroma_db_win' index.
+    - It extracts the top 5 most relevant document chunks (e.g., paragraphs from Leave_Policy.pdf).
+    - Returns these raw text chunks back up to LangChain.
+         │
+         ▼
+ 4. Context Stuffing & Prompt Assembly (LangChain)
+    - LangChain takes your system prompt guardrails.
+    - It "stuffs" the retrieved paragraphs into the {context} block.
+    - It injects the user's question into the {input} block.
+    - A single, massive text bundle is created.
+         │
+         ▼
+ 5. Local Inference Processing (Ollama + Llama 3.1)
+    - The bundled prompt text hits Ollama's local web server API.
+    - Llama 3.1 processes the text entirely within your local system RAM.
+    - It notices the strict rule: "If the answer is not in the context, say I don't know."
+    - It reads the context, drafts a short summary, and streams the answer strings back.
+         │
+         ▼
+ 6. Front-End Rendering (Streamlit)
+    - Clears the loading spinner (`st.spinner`).
+    - Outputs the text beautifully inside the custom `### 💡 Saksoft-Copilot Response` box.
