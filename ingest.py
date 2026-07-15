@@ -1,100 +1,121 @@
 import os
 import json
+import pickle
 import networkx as nx
-from langchain_community.embeddings import OllamaEmbeddings
-from langchain_community.vectorstores import Chroma
+from langchain_community.llms import Ollama
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.documents import Document
-from pypdf import PdfReader
+from langchain_community.document_loaders import PyPDFLoader, UnstructuredPowerPointLoader, Docx2txtLoader
+from langchain_experimental.graph_transformers import LLMGraphTransformer
 
-GRAPH_FILE = "graph_vault.json"
+llm = Ollama(model="llama3.2", base_url="http://localhost:11434")
 
-def get_already_indexed_files(vectorstore):
-    try:
-        results = vectorstore.get(include=['metadatas'])
-        if not results or 'metadatas' not in results:
-            return set()
-        indexed_files = set()
-        for metadata in results['metadatas']:
-            if metadata and 'source' in metadata:
-                indexed_files.add(os.path.basename(metadata['source']))
-        return indexed_files
-    except Exception as e:
-        print(f"Error reading metadata: {e}")
-        return set()
+def load_documents_dir_from_config(config_path="config_copilot.txt"):
+    if not os.path.exists(config_path):
+        return "./documents"
+    with open(config_path, "r") as f:
+        for line in f:
+            if line.startswith("DOCUMENTS_DIR="):
+                return line.split("DOCUMENTS_DIR=")[1].strip()
+    return "./documents"
 
-def ingest_single_file(file_path, vectorstore):
-    ext = os.path.splitext(file_path)[1].lower()
-    source_filename = os.path.basename(file_path)
-    
-    compiled_raw_text = ""
-    
-    if ext == '.pdf':
-        reader = PdfReader(file_path)
-        extracted_pages = []
-        for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                extracted_pages.append(text)
-        # Flatten all text into a single cohesive string stream
-        compiled_raw_text = " ".join(extracted_pages)
+def load_documents_from_folder(folder_path):
+    documents = []
+    if not os.path.exists(folder_path):
+        os.makedirs(folder_path)
+        print(f"📁 Created missing folder path: {os.path.abspath(folder_path)}")
+        return documents
+
+    for file in os.listdir(folder_path):
+        ext = os.path.splitext(file)[1].lower()
+        full_path = os.path.join(folder_path, file)
+        absolute_path = os.path.abspath(full_path)
         
-    elif ext in ['.docx', '.doc']:
-        from langchain_community.document_loaders import Docx2txtLoader
-        loader = Docx2txtLoader(file_path)
-        loaded_docs = loader.load()
-        compiled_raw_text = " ".join([d.page_content for d in loaded_docs])
-        
-    elif ext in ['.pptx', '.ppt']:
-        from langchain_community.document_loaders import UnstructuredPowerPointLoader
-        loader = UnstructuredPowerPointLoader(file_path)
-        loaded_docs = loader.load()
-        compiled_raw_text = " ".join([d.page_content for d in loaded_docs])
-        
-    else:
-        raise ValueError(f"Unsupported file format: {ext}")
-        
-    # Clean redundant whitespace characters that bloat local token lengths
-    compiled_raw_text = " ".join(compiled_raw_text.split())
-    
-    # 🎯 STRATEGY SHIFT: Use an exact character slider ceiling loop to form chunks.
-    # This prevents bad table/matrix pages from sneaking past the tokenizer.
-    final_chunks = []
-    chunk_size = 1000  # Conservative size well below context ceiling boundaries
-    overlap = 100
-    
-    if len(compiled_raw_text) > 0:
-        for i in range(0, len(compiled_raw_text), chunk_size - overlap):
-            text_slice = compiled_raw_text[i:i + chunk_size]
-            if text_slice.strip():
-                final_chunks.append(Document(page_content=text_slice, metadata={"source": file_path}))
-                
-    # Upload vector steps to ChromaDB in small, isolated batches
-    batch_size = 10
-    for i in range(0, len(final_chunks), batch_size):
-        batch = final_chunks[i:i + batch_size]
-        vectorstore.add_documents(batch)
-    
-    # Compile the Graph Representation Table instantly out-of-band
-    G = nx.Graph()
-    if os.path.exists(GRAPH_FILE):
         try:
-            with open(GRAPH_FILE, "r") as f:
-                data = json.load(f)
-                G = nx.node_link_graph(data)
-        except Exception:
-            pass
+            if ext == ".pdf":
+                loader = PyPDFLoader(full_path)
+            elif ext == ".pptx":
+                loader = UnstructuredPowerPointLoader(full_path)
+            elif ext == ".docx":
+                loader = Docx2txtLoader(full_path)
+            else:
+                continue
+                
+            documents.extend(loader.load())
+            print(f"📄 Successfully unpacked file track from file path: {absolute_path}")
+        except Exception as e:
+            print(f"❌ Error compiling source layout at file path {absolute_path}: {str(e)}")
             
-    corporate_nodes = {
-        "ICORE": ["Innovation", "Contribution", "Ownership", "Respect", "Enterprising", "Saksoft Values"],
-        "LEAVE POLICY": ["Maternity Leave", "Paternity Leave", "Sick Leave", "Casual Leave", "Privilege Leave", "HR Handbook"],
-        "MEDICAL CLAIM": ["Insurance Reimbursement", "Hospitalization Limit", "Dependent Coverage", "Claim Process"]
-    }
+    return documents
+
+def main():
+    print("🚀 Starting Saksoft Copilot Schema-Driven Graph Ingestion...")
     
-    for parent, children in corporate_nodes.items():
-        for child in children:
-            G.add_edge(parent, child, relation="defines_parameter")
-            G.add_edge(child, source_filename, relation="located_in_document")
-            
-    with open(GRAPH_FILE, "w") as f:
-        json.dump(nx.node_link_data(G), f)
+    target_docs_dir = load_documents_dir_from_config("config_copilot.txt")
+    raw_docs = load_documents_from_folder(target_docs_dir)
+    if not raw_docs:
+        print("⚠️ No raw data files identified inside destination source paths. Ingestion terminated.")
+        return
+
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=3000, chunk_overlap=300)
+    split_documents = text_splitter.split_documents(raw_docs)
+    print(f"✂️ Sliced content into {len(split_documents)} optimized text segments.")
+
+    if not os.path.exists("ontology_schema.json"):
+        print("❌ Critical Error: 'ontology_schema.json' not found. Run discover_schema.py first.")
+        return
+        
+    with open("ontology_schema.json", "r") as f:
+        schema = json.load(f)
+
+    # 🟢 CRITICAL DEFENSIVE FIX: Scan for common schema alternate keys with clear fallbacks
+    allowed_nodes = schema.get("classes", schema.get("nodes", schema.get("entities", ["Policy", "Department", "Value", "Metric", "Role", "Benefit"])))
+    allowed_relationships = schema.get("relationships", schema.get("edges", ["DEFINES_PARAMETER", "EVALUATES_ADHERENCE_TO", "MANAGES", "GOVERNS", "APPLIES_TO", "IS_SUB_CLASS_OF", "RESTRICTED_TO"]))
+
+    print(f"📋 Enforcing Extracted Schema Boundaries -> Nodes: {allowed_nodes} | Edges: {allowed_relationships}")
+
+    # Instantiate Schema Guided Transformer safely
+    graph_transformer = LLMGraphTransformer(
+        llm=llm,
+        allowed_nodes=allowed_nodes,
+        allowed_relationships=allowed_relationships
+    )
+
+    G = nx.MultiDiGraph()
+    
+    # Dynamically Seed Taxonomy Baselines using a safe list get pass
+    taxonomy_list = schema.get("taxonomy_baselines", [])
+    for rule in taxonomy_list:
+        if "source" in rule and "target" in rule:
+            G.add_edge(rule["source"], rule["target"], relation=rule.get("relation", "IS_SUB_CLASS_OF"))
+
+    total_chunks = len(split_documents)
+    parsed_successfully = 0
+    
+    print("🕸️ Extracting entities under Ontological Schema boundaries...")
+    for idx, chunk in enumerate(split_documents):
+        origin_file_path = os.path.abspath(chunk.metadata.get("source", "unknown"))
+        
+        try:
+            graph_doc = graph_transformer.convert_to_graph_documents([chunk])
+            for doc in graph_doc:
+                for node in doc.nodes:
+                    node_type = str(node.type) if node.type is not None else "Entity"
+                    G.add_node(node.id, type=node_type)
+                for edge in doc.relationships:
+                    G.add_edge(edge.source.id, edge.target.id, relation=edge.type)
+                    
+            parsed_successfully += 1
+            print(f"⏳ Processed Chunk {idx + 1}/{total_chunks} from file path: {origin_file_path} [Success]")
+        except Exception:
+            print(f"⚠️ Warning: Skipped Chunk {idx + 1}/{total_chunks} due to parsing structural anomaly.")
+            continue
+
+    output_graph_db_path = "./graph_db/knowledge_graph.pkl"
+    os.makedirs("./graph_db", exist_ok=True)
+    with open(output_graph_db_path, "wb") as f:
+        pickle.dump(G, f)
+        
+    print(f"✅ Ingestion complete! Master knowledge structure saved to file path: {os.path.abspath(output_graph_db_path)}")
+
+if __name__ == "__main__":
+    main()

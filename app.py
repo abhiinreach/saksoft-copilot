@@ -1,118 +1,121 @@
-import streamlit as st
 import os
 import json
-import requests
+import pickle
 import networkx as nx
-from langchain_community.embeddings import OllamaEmbeddings
-from langchain_community.vectorstores import Chroma
-from langchain_classic.chains import RetrievalQA
 from langchain_community.llms import Ollama
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader, UnstructuredPowerPointLoader, Docx2txtLoader
+from langchain_experimental.graph_transformers import LLMGraphTransformer
 
-st.set_page_config(page_title="Saksoft Copilot - Graph RAG Portal", layout="wide")
-GRAPH_FILE = "graph_vault.json"
+llm = Ollama(model="llama3.2", base_url="http://localhost:11434")
 
-def is_ollama_running():
-    try:
-        response = requests.get("http://localhost:11434/", timeout=2)
-        return response.status_code == 200
-    except requests.exceptions.ConnectionError:
-        return False
+def load_documents_dir_from_config(config_path="config_copilot.txt"):
+    if not os.path.exists(config_path):
+        return "./documents"
+    with open(config_path, "r") as f:
+        for line in f:
+            if line.startswith("DOCUMENTS_DIR="):
+                return line.split("DOCUMENTS_DIR=")[1].strip()
+    return "./documents"
 
-def get_graph_context(user_query):
-    """
-    Queries the localized NetworkX file map to fetch adjacent nodes and linkages.
-    """
-    if not os.path.exists(GRAPH_FILE):
-        return ""
-    try:
-        with open(GRAPH_FILE, "r") as f:
-            G = nx.node_link_graph(json.load(f))
+def load_documents_from_folder(folder_path):
+    documents = []
+    if not os.path.exists(folder_path):
+        os.makedirs(folder_path)
+        print(f"📁 Created missing folder path: {os.path.abspath(folder_path)}")
+        return documents
+
+    for file in os.listdir(folder_path):
+        ext = os.path.splitext(file)[1].lower()
+        full_path = os.path.join(folder_path, file)
+        absolute_path = os.path.abspath(full_path)
         
-        matched_context = []
-        for node in G.nodes():
-            if str(node).lower() in user_query.lower():
-                for neighbor in G.neighbors(node):
-                    rel = G[node][neighbor].get("relation", "connected_to")
-                    matched_context.append(f"Entity Link: [{node}] --({rel})--> [{neighbor}]")
-        return "\n".join(matched_context)
-    except Exception:
-        return ""
+        try:
+            if ext == ".pdf":
+                loader = PyPDFLoader(full_path)
+            elif ext == ".pptx":
+                loader = UnstructuredPowerPointLoader(full_path)
+            elif ext == ".docx":
+                loader = Docx2txtLoader(full_path)
+            else:
+                continue
+                
+            documents.extend(loader.load())
+            print(f"📄 Successfully unpacked file track from file path: {absolute_path}")
+        except Exception as e:
+            print(f"❌ Error compiling source layout at file path {absolute_path}: {str(e)}")
+            
+    return documents
 
-st.title("🕸️ Saksoft Copilot Graph RAG Search Portal")
-st.caption("Active Enterprise Hybrid Search Engine: Knowledge Graphs + High-Dimensional Vectors")
-st.write("---")
+def main():
+    print("🚀 Starting Saksoft Copilot Schema-Driven Graph Ingestion...")
+    
+    target_docs_dir = load_documents_dir_from_config("config_copilot.txt")
+    raw_docs = load_documents_from_folder(target_docs_dir)
+    if not raw_docs:
+        print("⚠️ No raw data files identified inside destination source paths. Ingestion terminated.")
+        return
 
-st.sidebar.header("🔐 Identity & Access Management")
-user_role = st.sidebar.selectbox("Select Simulation Profile Role:", ["Employee", "Manager", "Admin", "HR-Specialist"])
-st.sidebar.info(f"Active Filtering Profile: **{user_role}**")
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=3000, chunk_overlap=300)
+    split_documents = text_splitter.split_documents(raw_docs)
+    print(f"✂️ Sliced content into {len(split_documents)} optimized text segments.")
 
-if not is_ollama_running():
-    st.error("❌ Connection Failure: Ollama server is offline.")
-else:
-    try:
-        embeddings = OllamaEmbeddings(model="nomic-embed-text")
-        vectorstore = Chroma(persist_directory="chroma_db", embedding_function=embeddings)
+    if not os.path.exists("ontology_schema.json"):
+        print("❌ Critical Error: 'ontology_schema.json' not found. Run discover_schema.py first.")
+        return
         
-        # Direct initialization passing num_ctx as a standard top-level parameter to process both RAG fields safely
-        llm = Ollama(model="llama3.1", num_ctx=16384)
+    with open("ontology_schema.json", "r") as f:
+        schema = json.load(f)
+
+    # 🟢 CRITICAL DEFENSIVE FIX: Scan for common schema alternate keys with clear fallbacks
+    allowed_nodes = schema.get("classes", schema.get("nodes", schema.get("entities", ["Policy", "Department", "Value", "Metric", "Role", "Benefit"])))
+    allowed_relationships = schema.get("relationships", schema.get("edges", ["DEFINES_PARAMETER", "EVALUATES_ADHERENCE_TO", "MANAGES", "GOVERNS", "APPLIES_TO", "IS_SUB_CLASS_OF", "RESTRICTED_TO"]))
+
+    print(f"📋 Enforcing Extracted Schema Boundaries -> Nodes: {allowed_nodes} | Edges: {allowed_relationships}")
+
+    # Instantiate Schema Guided Transformer safely
+    graph_transformer = LLMGraphTransformer(
+        llm=llm,
+        allowed_nodes=allowed_nodes,
+        allowed_relationships=allowed_relationships
+    )
+
+    G = nx.MultiDiGraph()
+    
+    # Dynamically Seed Taxonomy Baselines using a safe list get pass
+    taxonomy_list = schema.get("taxonomy_baselines", [])
+    for rule in taxonomy_list:
+        if "source" in rule and "target" in rule:
+            G.add_edge(rule["source"], rule["target"], relation=rule.get("relation", "IS_SUB_CLASS_OF"))
+
+    total_chunks = len(split_documents)
+    parsed_successfully = 0
+    
+    print("🕸️ Extracting entities under Ontological Schema boundaries...")
+    for idx, chunk in enumerate(split_documents):
+        origin_file_path = os.path.abspath(chunk.metadata.get("source", "unknown"))
         
-        retriever = vectorstore.as_retriever(search_kwargs={"filter": {"role_visibility": user_role}})
-        
-        st.subheader("🔍 Query Your Enterprise Knowledge Vault")
-        user_query = st.text_input("Enter your request:")
-        
-        if user_query:
-            with st.spinner("Executing Graph RAG Hybrid traversal Loops..."):
-                # 🚨 OLD BROKEN LINE:
-                # vector_docs = retriever.get_relevant_documents(user_query)
-                
-                # 🎯 FIXED LINE: Use .invoke() for modern LangChain retrievers!
-                vector_docs = retriever.invoke(user_query)
-                vector_context = "\n".join([doc.page_content for doc in vector_docs])
-                
-                # 2. Fetch Structured Relationship Nodes
-                graph_context = get_graph_context(user_query)
-                
-                # 3. Combine both context boundaries
-                master_context = f"--- VECTOR DATA ---\n{vector_context}\n\n--- KNOWLEDGE GRAPH DATA ---\n{graph_context}"
-                
-                prompt = (
-                    f"Synthesize an answer for the question below using both raw document passages "
-                    f"and structured entity relationship paths if available.\n\nContext:\n{master_context}\n\n"
-                    f"Question: {user_query}\nAnswer:"
-                )
-                
-                response = llm.invoke(prompt)
-                
-                # 1. Invoke local llama3.1 with master prompt matrix
-                response = llm.invoke(prompt)
-                
-                # ✨ Clean Executive Interface: Only show the direct answer to the user
-                st.markdown("### 🎯 Copilot Response")
-                st.write(response)
-                
-                st.write("---")
-                
-                # 📚 Collapsible Technical Sandbox: All raw paths and graph lines live here out of sight
-                with st.expander("📚 View Engineering & Retrieval Audit Logs"):
-                    st.info("💡 Note: This debugging panel is exposed for leadership architectural validation metrics.")
+        try:
+            graph_doc = graph_transformer.convert_to_graph_documents([chunk])
+            for doc in graph_doc:
+                for node in doc.nodes:
+                    node_type = str(node.type) if node.type is not None else "Entity"
+                    G.add_node(node.id, type=node_type)
+                for edge in doc.relationships:
+                    G.add_edge(edge.source.id, edge.target.id, relation=edge.type)
                     
-                    # Section A: Display Structured Graph Nodes
-                    if graph_context:
-                        st.markdown("**1. Graph Entity Clusters Traversed:**")
-                        st.code(graph_context, language="text")
-                        
-                    # Section B: Display Vector Paths & Snippets
-                    st.markdown("**2. High-Dimensional Vector Passages Retrieved:**")
-                    for idx, doc in enumerate(vector_docs):
-                        # Extract clean absolute system path strings
-                        raw_source_path = doc.metadata.get('source', 'Unknown Vault Node')
-                        clean_filename = os.path.basename(raw_source_path)
-                        
-                        st.caption(f"**Chunk {idx+1} Source File:** `{clean_filename}`")
-                        st.caption(f"*Full Path:* `{raw_source_path}`")
-                        st.write(doc.page_content[:400] + "...")
-                        st.write("---")
-                        
-    except Exception as e:
-        st.error(f"Failed to bootstrap localized graph vault engine parameters: {e}")
+            parsed_successfully += 1
+            print(f"⏳ Processed Chunk {idx + 1}/{total_chunks} from file path: {origin_file_path} [Success]")
+        except Exception:
+            print(f"⚠️ Warning: Skipped Chunk {idx + 1}/{total_chunks} due to parsing structural anomaly.")
+            continue
+
+    output_graph_db_path = "./graph_db/knowledge_graph.pkl"
+    os.makedirs("./graph_db", exist_ok=True)
+    with open(output_graph_db_path, "wb") as f:
+        pickle.dump(G, f)
+        
+    print(f"✅ Ingestion complete! Master knowledge structure saved to file path: {os.path.abspath(output_graph_db_path)}")
+
+if __name__ == "__main__":
+    main()
